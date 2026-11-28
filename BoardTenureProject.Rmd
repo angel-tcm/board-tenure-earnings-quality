@@ -1,0 +1,231 @@
+---
+title: "GroupProject_Part2"
+author: "Tsai Ching Man"
+date: "2026-11-26"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(DBI)
+library(RPostgres)
+library(dplyr)
+library(dbplyr)
+library(readr)
+library(tidyverse)
+library(janitor)
+```
+```{r, eval=FALSE}
+wrds <-
+  dbConnect(
+    Postgres(),
+    host = "wrds-pgdata.wharton.upenn.edu",
+    port = 9737,
+    sslmode = "require",
+    dbname = "wrds",
+    user = "",
+    password = ""
+    )
+```
+
+```{r, eval=FALSE}
+funda <-
+  wrds %>% 
+  tbl(in_schema("comp", "funda"))
+
+comp_local <- 
+  funda %>% 
+  filter(
+    indfmt == "INDL",
+    datafmt == "STD",
+    popsrc == "D",
+    consol == "C",
+    fyear >= 2000,
+    fyear <= 2025
+  ) %>% 
+  select(
+    gvkey,
+    datadate,
+    fyear,
+    sic = sich,
+    cusip,
+    cik,
+    at,
+    ni,
+    oancf,
+    sale,
+    ppent,
+    dltt,
+    dlc,
+    rect
+  ) %>% 
+  collect()
+
+write_csv(comp_local, "compustat_data.csv")
+
+dbDisconnect(wrds)
+```
+
+```{r}
+comp_base <- read_csv("/Users/angeltcm/compustat_data.csv", show_col_types = FALSE) %>% 
+  clean_names() %>% 
+  mutate(
+    gvkey = as.character(gvkey),
+    fyear = as.integer(fyear),
+    sic_num = suppressWarnings(as.integer(sic)),
+    sic2 = sic_num %/% 100L,
+    at = as.numeric(at),
+    ni = as.numeric(ni),
+    oancf = as.numeric(oancf),
+    sale = as.numeric(sale),
+    ppent = as.numeric(ppent),
+    dltt = as.numeric(dltt),
+    dlc = as.numeric(dlc),
+    rect = as.numeric(rect)
+  ) %>% 
+  filter(
+    !is.na(gvkey), !is.na(fyear),
+    !is.na(at), at > 0,
+    !is.na(ni), !is.na(oancf), !is.na(sale),
+    is.na(sic_num)|!(sic_num >= 6000 & sic_num <= 6999),
+    is.na(sic_num)|!(sic_num >= 4900 & sic_num <= 4999)
+  ) %>% 
+  arrange(gvkey, fyear, desc(at), desc(datadate)) %>% 
+  distinct(gvkey, fyear, .keep_all = TRUE)
+
+comp_vars <- comp_base %>% 
+  arrange(gvkey, fyear) %>% 
+  group_by(gvkey) %>% 
+  mutate(
+    lag_fyear = lag(fyear),
+    at_lag1 = if_else(lag_fyear == fyear - 1L, lag(at), NA_real_),
+    sale_lag1 = if_else(lag_fyear == fyear - 1L, lag(sale), NA_real_),
+    rect_lag1 = if_else(lag_fyear == fyear - 1L, lag(rect), NA_real_),
+    Size = log(at),
+    ROA = ni/at,
+    Leverage = (coalesce(dltt, 0) + coalesce(dlc, 0))/at,
+    TA = ni - oancf,
+    TA_scaled = TA / at_lag1,
+    inv_at_lag1 = 1 / at_lag1,
+    d_sale_adj = ((sale - sale_lag1) - (coalesce(rect, 0) - coalesce(rect_lag1, 0))) / at_lag1,
+    ppe_scaled = coalesce(ppent, 0) / at_lag1,
+    roa_lag1 = ni/at_lag1
+  ) %>% 
+  ungroup() %>% 
+  filter(
+    !is.na(at_lag1), at_lag1 > 0,
+    !is.na(TA_scaled), !is.na(d_sale_adj), !is.na(ppe_scaled),
+    !is.na(sic2)
+  )
+
+accruals_est <- comp_vars %>% 
+  group_by(sic2, fyear) %>% 
+  filter(n() >= 10) %>% 
+  group_modify(~{
+    df <- .x
+    m_mj <- lm(TA_scaled ~ inv_at_lag1 + d_sale_adj + ppe_scaled, data = df)
+    df$DA <- as.numeric(residuals(m_mj))
+    m_perf <- lm(TA_scaled ~ inv_at_lag1 + d_sale_adj + ppe_scaled + roa_lag1, data = df)
+    df$DA_perf <- as.numeric(residuals(m_perf))
+    
+    df
+  }) %>% 
+  ungroup() %>% 
+  mutate(
+    Abs_DA = abs(DA),
+    Abs_DA_perf = abs(DA_perf),
+    Abs_TA_scaled = abs(TA_scaled)
+  )
+
+winsorize_1_99 <- function(x){
+  q <- quantile(x, probs = c(0.01, 0.99), na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+
+earnings_quality <- accruals_est %>% 
+  mutate(
+    across(
+      c(Size, ROA, Leverage, TA, TA_scaled, DA, Abs_DA, DA_perf, Abs_DA_perf, Abs_TA_scaled),
+      winsorize_1_99
+    )
+  )
+
+write_csv(earnings_quality, "earnings_quality.csv")
+
+fig4 <- ggplot(earnings_quality, aes(x = DA))+
+  geom_histogram(bins = 60, fill = "#2B5C8F", color = "white", alpha = 0.88) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "#C0392B", linewidth = 0.8)+
+  coord_cartesian(xlim = c(-0.4, 0.4)) +
+  labs(
+    title = "Figure 4: Distribution of Discretionary Accruals (Modified Jones)",
+    x = "Discretionaru Accruals (DA)",
+    y = "Number of Firm-Years"
+  )+
+  theme_minimal()
+
+print(fig4)
+ggsave("figure4_da_distribution.png", plot = fig4, width = 7, height = 4.5, dpi = 300)
+
+fig5_df <- earnings_quality %>% 
+  mutate(
+    Size_Quartile = factor(
+      ntile(Size, 4),
+      levels = 1:4,
+      labels = c("Q1 (Smallest)", "Q2", "Q3", "Q4 (Largest)")
+    )
+  ) %>% 
+  group_by(Size_Quartile) %>% 
+  summarize(mean_abs_da = mean(Abs_DA, na.rm = TRUE), .groups = "drop")
+
+fig5 <- ggplot(fig5_df, aes(x = Size_Quartile, y = mean_abs_da)) +
+  geom_col(fill = "#1F618D", width = 0.6) + 
+  labs(
+    title = "Figure 5: Mean Absolute Discretionary Accruals (|DA|) by Firm Size",
+    x = "Firm Size Quartile (ln(AT))",
+    y = "Mean |DA|"
+  ) +
+  theme_minimal()
+
+print(fig5)
+ggsave("figure5_da_by_size.png", plot = fig5, width = 7, height = 4.5, dpi = 300)
+```
+
+**Methodology write-up**
+
+## Data Description
+
+We obtain annual firm-level accounting data from Compustat Fundamentals Annual (`comp.funda`) covering fiscal years 2000–2025, retaining prior-year observations (`fyear - 1`) to construct lagged variables. Following standard accounting research conventions, we keep consolidated North American industrial filings (`indfmt = "INDL"`, `datafmt = "STD"`, `popsrc = "D"`, `consol = "C"`), exclude financial firms (SIC 6000–6999) and regulated utilities (SIC 4900–4999) due to distinct capital structures and regulatory rules, remove duplicate firm-year entries (`gvkey`, `fyear`), and require positive total assets (`AT`) and lagged total assets ($AT_{t-1}$).
+
+The dataset includes firm and industry identifiers (`gvkey`, `datadate`, `fyear`, `sic`, `cusip`, `cik`) along with key accounting items: total assets (`AT`), net income (`NI`), operating cash flows (`OANCF`), sales (`SALE`), accounts receivable (`RECT`), net property, plant, and equipment (`PPENT`), long-term debt (`DLTT`), and debt in current liabilities (`DLC`). All continuous variables are winsorized at the 1st and 99th percentiles to reduce outlier distortion.
+
+## Variable Definitions
+
+* **Control Variables:**
+  * **Firm Size ($\text{Size}$):** $\ln(AT_t)$, capturing scale differences across firms.
+  * **Return on Assets ($\text{ROA}$):** $NI_t / AT_t$, measuring operating profitability.
+  * **Financial Leverage ($\text{Leverage}$):** $(DLTT_t + DLC_t) / AT_t$, measuring debt relative to total assets.
+* **Total Accruals ($\text{TA}$) and Scaled Accruals:**
+  * Total accruals are computed from the cash flow statement as $TA_t = NI_t - OANCF_t$, capturing non-cash earnings.
+  * Scaled accruals divide total accruals by lagged total assets ($TA_t / AT_{t-1}$) so firms of different sizes can be compared consistently.
+* **Discretionary Accruals ($\text{DA}$) and Earnings Quality ($|\text{DA}|$):**
+  * **Discretionary Accruals ($\text{DA}_t$):** The residual ($\varepsilon_t$) from cross-sectional Modified Jones regressions estimated within each two-digit SIC industry and fiscal year.
+  * **Earnings Quality ($|\text{DA}_t|$):** The absolute value of discretionary accruals; higher $|\text{DA}_t|$ indicates greater accrual magnitude and **lower earnings quality**.
+
+## Earnings Quality Methodology
+
+We estimate the cross-sectional **Modified Jones Model** (Dechow, Sloan, and Sweeney, 1995) within each two-digit SIC industry-year cell (requiring at least 10 firm-year observations):
+
+$$\frac{TA_t}{AT_{t-1}} = \alpha + \beta_1 \left(\frac{1}{AT_{t-1}}\right) + \beta_2 \left(\frac{\Delta SALE_t - \Delta RECT_t}{AT_{t-1}}\right) + \beta_3 \left(\frac{PPENT_t}{AT_{t-1}}\right) + \varepsilon_t$$
+
+Adjusting sales changes for changes in receivables ($\Delta SALE_t - \Delta RECT_t$) helps isolate credit-sales manipulation, while $PPENT_t / AT_{t-1}$ captures normal depreciation accruals. The residual $\hat{\varepsilon}_t = DA_t$ measures discretionary accruals.
+
+To address Prof. Kim's suggestion to include multiple measures of earnings quality with clear rationale, we also construct:
+
+1. **Performance-Controlled Discretionary Accruals ($|\text{DA\_perf}_t|$):** Following Kothari, Leone, and Wasley (2005), adding scaled net income ($NI_t / AT_{t-1}$) to the first-stage industry-year regression controls for performance-related accrual variation so high-performing or distressed firms are not misclassified.
+
+2. **Model-Free Scaled Total Accruals ($|\text{TA\_scaled}_t| = |TA_t / AT_{t-1}|$):** Following Sloan (1996), the absolute value of scaled total accruals captures the gap between earnings and operating cash flows directly without relying on parametric regression assumptions.
